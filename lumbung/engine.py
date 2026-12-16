@@ -82,7 +82,8 @@ def _rel(abs_path: str) -> str:
 
 
 def new_snapshot_id() -> str:
-    return now_utc().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    # Microsecond precision keeps lexical order == chronological order, even for back-to-back runs.
+    return now_utc().strftime("%Y%m%dT%H%M%S.%fZ") + "-" + uuid.uuid4().hex[:8]
 
 
 def open_targets(cfg: Config, passphrase: str, names: list[str] | None = None,
@@ -555,9 +556,11 @@ def restore(cfg: Config, passphrase: str, snapshot: str, dest: str, source: str 
 
 def select_keep(snapshot_ids: list[str], rules: dict) -> set[str]:
     def when(sid: str) -> dt.datetime:
-        return dt.datetime.strptime(sid.split("-")[0], "%Y%m%dT%H%M%SZ")
+        stamp = sid.split("-")[0]
+        fmt = "%Y%m%dT%H%M%S.%fZ" if "." in stamp else "%Y%m%dT%H%M%SZ"
+        return dt.datetime.strptime(stamp, fmt)
 
-    ordered = sorted(snapshot_ids, key=when, reverse=True)
+    ordered = sorted(snapshot_ids, key=lambda s: (when(s), s), reverse=True)
     keep = set(ordered[: int(rules.get("keep_last", 0))])
     for rule, bucket in (("keep_daily", lambda d: d.date()),
                          ("keep_weekly", lambda d: d.isocalendar()[:2]),

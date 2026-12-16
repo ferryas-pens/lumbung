@@ -75,7 +75,7 @@ Example output:
 lumbung snapshots
 lumbung ls latest
 lumbung restore latest --to /srv/restore                 # auto: best copy first, per-chunk fallback
-lumbung restore 20261217T013000Z --from cloud --to /srv/restore --include srv/app/uploads
+lumbung restore 20261217T013000 --from cloud --to /srv/restore --include srv/app/uploads
 ```
 
 Paths inside a snapshot are absolute paths without the leading slash. To restore `/srv/app` in place, use `--to / --include srv/app --overwrite`, and only after a restore to scratch space has been checked.

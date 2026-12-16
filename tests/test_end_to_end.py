@@ -216,3 +216,8 @@ def test_cli_flow(make_config, tmp_path):
 
 def test_chunk_key_layout():
     assert chunk_key("abcdef") == "data/ab/abcdef"
+
+
+def test_snapshot_ids_sort_chronologically_within_one_second():
+    ids = [engine.new_snapshot_id() for _ in range(50)]
+    assert sorted(ids) == ids
