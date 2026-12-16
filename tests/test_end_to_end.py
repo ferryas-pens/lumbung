@@ -1,0 +1,218 @@
+import hashlib
+import os
+from pathlib import Path
+
+import pytest
+from botocore.exceptions import ClientError
+from click.testing import CliRunner
+
+from lumbung import engine, policy
+from lumbung.backends import ImmutableViolation, LocalBackend, build_backend
+from lumbung.cli import main
+from lumbung.crypto import IntegrityError, Keys, WrongPassphrase
+from lumbung.repo import chunk_key
+
+PW = "correct horse battery staple"
+
+
+def tree_digest(root: Path) -> dict:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if p.is_symlink():
+            out[rel] = "link:" + os.readlink(p)
+        elif p.is_file():
+            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+def test_crypto_roundtrip_and_tamper():
+    k = Keys.generate()
+    blob = k.seal(b"hello", aad="x")
+    assert k.open(blob, aad="x") == b"hello"
+    with pytest.raises(IntegrityError):
+        k.open(blob[:-1] + bytes([blob[-1] ^ 1]), aad="x")
+    with pytest.raises(IntegrityError):
+        k.open(blob, aad="other-id")
+    wrapped = k.wrap(PW, n=2**12)
+    assert Keys.unwrap(wrapped, PW).key_id == k.key_id
+    with pytest.raises(WrongPassphrase):
+        Keys.unwrap(wrapped, "wrong")
+
+
+def test_full_cycle_is_compliant(make_config, source, tmp_path):
+    cfg = make_config()
+    assert set(engine.init_targets(cfg, PW)) == {"nas", "cloud", "usb"}
+    assert not (tmp_path / "usb-mount").exists(), "offline target must be detached after init"
+
+    rep = engine.backup(cfg, PW)
+    assert rep["status"] == "ok", rep
+    assert set(rep["targets"]) == {"nas", "cloud", "usb"}
+    assert all(v["errors"] == 0 and v["level"] == "restore-test" for v in rep["verify"].values())
+    assert not (tmp_path / "usb-mount").exists()
+
+    res = policy.evaluate(cfg)
+    assert res["compliant"], policy.to_markdown(res)
+    by_title = {r["title"]: r for r in res["rules"]}
+    assert by_title["copies of data"]["actual"] == 4
+    assert by_title["immutable copy"]["counted"] == ["cloud"]
+    assert by_title["offline / air-gapped copy"]["counted"] == ["usb"]
+
+    # Restore from each copy and compare byte-for-byte with the source.
+    expected = {k: v for k, v in tree_digest(source).items() if not k.endswith(".tmp")}
+    for name in ("nas", "cloud", "usb"):
+        dest = tmp_path / f"restore-{name}"
+        out = engine.restore(cfg, PW, "latest", str(dest), source=name)
+        assert out["errors"] == []
+        restored_root = dest / str(source).lstrip("/")
+        assert tree_digest(restored_root) == expected
+        assert (restored_root / "docs" / "report.txt").stat().st_mode & 0o777 == 0o640
+
+
+def test_dedup_second_backup_writes_no_new_chunks(make_config):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="none")
+    rep = engine.backup(cfg, PW, verify_level="structure")
+    assert all(t["new_chunks"] == 0 for t in rep["targets"].values())
+
+
+def test_corruption_is_detected_and_restore_falls_back(make_config, tmp_path, source):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW)
+    nas = tmp_path / "nas"
+    victim = sorted(p for p in (nas / "data").rglob("*") if p.is_file())[-1]
+    victim.write_bytes(victim.read_bytes()[:-5] + b"XXXXX")  # bit rot / ransomware tampering
+
+    out = engine.verify(cfg, PW, ["nas"], "data")
+    assert out["nas"]["errors"] == 1
+    assert not policy.evaluate(cfg)["compliant"]  # the "0" rule fails
+
+    dest = tmp_path / "restore"
+    res = engine.restore(cfg, PW, "latest", str(dest))  # auto: nas first, then fall back
+    assert res["errors"] == []
+    assert res["fallbacks"], "corrupt chunk must be served by another copy"
+
+
+def test_object_lock_blocks_deletion(make_config):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="none")
+    cloud = build_backend(cfg.target("cloud").spec)
+    assert cloud.immutability().level == "object-lock-compliance"
+    key = cloud.list("data/")[0]
+    assert cloud.retain_until(key) is not None
+    with pytest.raises(ImmutableViolation):
+        cloud.delete(key)
+    # Even bypassing Lumbung, the storage itself refuses to destroy the locked version.
+    with pytest.raises(ClientError):
+        cloud.s3.delete_object(Bucket=cloud.bucket, Key=key, VersionId=cloud.version_id(key))
+    out = engine.prune(cfg, PW, ["cloud"])
+    assert out["cloud"]["removed"] == []
+
+
+def test_local_worm_refuses_overwrite_and_delete(tmp_path):
+    b = LocalBackend(str(tmp_path / "worm"), worm={"days": 7})
+    b.put("data/aa/x", b"1")
+    with pytest.raises(ImmutableViolation):
+        b.put("data/aa/x", b"2")
+    with pytest.raises(ImmutableViolation):
+        b.delete("data/aa/x")
+    assert b.immutability().level in {"software", "filesystem"}
+    assert b.list("data/") == ["data/aa/x"]
+
+
+def test_policy_fails_without_offline_and_immutable(make_config):
+    cfg = make_config()
+    cfg.targets = [t for t in cfg.targets if t.name == "nas"]
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW)
+    res = policy.evaluate(cfg)
+    failed = {r["title"] for r in res["rules"] if not r["passed"]}
+    assert failed == {"copies of data", "different media types", "off-site copy",
+                      "immutable copy", "offline / air-gapped copy"}
+
+
+def test_offline_left_attached_does_not_count(make_config, tmp_path):
+    cfg = make_config()
+    usb = cfg.target("usb")
+    usb.spec["offline"]["disconnect_cmd"] = "true"  # operator forgot to unplug the drive
+    engine.init_targets(cfg, PW)
+    rep = engine.backup(cfg, PW)
+    assert rep["status"] == "failed" and "usb" in rep["detach_problems"]
+    rule = {r["title"]: r for r in policy.evaluate(cfg)["rules"]}["offline / air-gapped copy"]
+    assert not rule["passed"]
+
+
+def test_unverified_backup_does_not_count(make_config):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="data")  # checksum only, no restore test
+    res = policy.evaluate(cfg)
+    assert not res["compliant"]
+    assert {r["title"]: r for r in res["rules"]}["copies of data"]["actual"] == 1
+
+
+def test_restore_rejects_path_traversal(make_config, tmp_path):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    opened, _ = engine.open_targets(cfg, PW, ["nas"])
+    repo = opened["nas"].repo
+    cid, _ = repo.put_chunk(b"pwned")
+    evil = {"id": "20260101T000000Z-evil0001", "files": [
+        {"path": "../escape.txt", "type": "file", "mode": 0o644, "mtime": 0, "size": 5,
+         "sha256": hashlib.sha256(b"pwned").hexdigest(), "chunks": [cid]},
+        {"path": "lnk", "type": "symlink", "target": str(tmp_path), "mode": 0o777, "mtime": 0},
+        {"path": "lnk/escape2.txt", "type": "file", "mode": 0o644, "mtime": 0, "size": 5,
+         "sha256": hashlib.sha256(b"pwned").hexdigest(), "chunks": [cid]},
+    ]}
+    out = engine.restore_snapshot([repo], evil, str(tmp_path / "dest"), restore_owner=False)
+    assert len(out["errors"]) == 2
+    assert not (tmp_path / "escape.txt").exists() and not (tmp_path / "escape2.txt").exists()
+
+
+def test_prune_keeps_referenced_chunks(make_config, tmp_path, source):
+    cfg = make_config(retention={"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0})
+    cfg.targets = [t for t in cfg.targets if t.name == "nas"]
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="none")
+    (source / "new.bin").write_bytes(os.urandom(1000))
+    os.remove(source / "db.dump")
+    engine.backup(cfg, PW, verify_level="none")
+    out = engine.prune(cfg, PW)
+    assert len(out["nas"]["removed"]) == 1 and out["nas"]["chunks_removed"] == 2
+    assert engine.verify(cfg, PW, ["nas"], "restore-test")["nas"]["errors"] == 0
+
+
+def test_select_keep():
+    ids = [f"2026{m:02d}{d:02d}T010000Z-aaaaaaaa" for m in (10, 11, 12) for d in (1, 2, 3)]
+    keep = engine.select_keep(ids, {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 3})
+    assert "20261203T010000Z-aaaaaaaa" in keep and "20261202T010000Z-aaaaaaaa" in keep
+    assert "20261103T010000Z-aaaaaaaa" in keep and "20261003T010000Z-aaaaaaaa" in keep
+    assert len(keep) == 4
+
+
+def test_cli_flow(make_config, tmp_path):
+    cfg = make_config()
+    r = CliRunner()
+    base = ["-c", str(cfg.path)]
+    assert r.invoke(main, base + ["init"]).exit_code == 0
+    res = r.invoke(main, base + ["backup", "--tag", "daily"])
+    assert res.exit_code == 0, res.output
+    res = r.invoke(main, base + ["policy"])
+    assert res.exit_code == 0 and "COMPLIANT" in res.output, res.output
+    assert r.invoke(main, base + ["ls", "--target", "nas"]).exit_code == 0
+    assert r.invoke(main, base + ["restore", "latest", "--to", str(tmp_path / "r")]).exit_code == 0
+    out = tmp_path / "report.md"
+    assert r.invoke(main, base + ["report", "-o", str(out)]).exit_code == 0
+    assert "COMPLIANT" in out.read_text()
+    # Tamper with the NAS copy -> verify fails -> policy exits 2.
+    victim = sorted(p for p in (tmp_path / "nas" / "data").rglob("*") if p.is_file())[0]
+    victim.write_bytes(b"\x01garbage" * 10)
+    assert r.invoke(main, base + ["verify", "--target", "nas"]).exit_code == 1
+    assert r.invoke(main, base + ["policy"]).exit_code == 2
+
+
+def test_chunk_key_layout():
+    assert chunk_key("abcdef") == "data/ab/abcdef"

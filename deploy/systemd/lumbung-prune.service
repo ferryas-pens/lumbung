@@ -1,0 +1,7 @@
+[Unit]
+Description=Lumbung retention (locked objects are skipped)
+
+[Service]
+Type=oneshot
+Environment=LUMBUNG_CONFIG=/etc/lumbung/lumbung.yaml
+ExecStart=/usr/local/bin/lumbung prune

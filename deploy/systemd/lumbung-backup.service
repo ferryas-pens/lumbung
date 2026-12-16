@@ -1,0 +1,14 @@
+[Unit]
+Description=Lumbung backup (3-2-1-1-1-0)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=LUMBUNG_CONFIG=/etc/lumbung/lumbung.yaml
+ExecStart=/usr/local/bin/lumbung backup
+ExecStartPost=/usr/local/bin/lumbung policy
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full
+PrivateTmp=true

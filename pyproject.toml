@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lumbung"
+version = "0.1.0"
+description = "Encrypted, deduplicated, verified backup and restore that enforces the 3-2-1-1-1-0 rule"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [{ name = "CSRG PENS" }]
+keywords = ["backup", "restore", "3-2-1", "immutable", "air-gap", "ransomware", "object-lock"]
+dependencies = ["cryptography>=42", "PyYAML>=6", "click>=8.1"]
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.34"]
+dev = ["pytest>=8", "boto3>=1.34", "moto[s3,server]>=5", "ruff>=0.5"]
+
+[project.scripts]
+lumbung = "lumbung.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lumbung*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
