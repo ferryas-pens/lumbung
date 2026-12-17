@@ -125,6 +125,35 @@ Give the backup host credentials that can `PutObject`, `GetObject`, `ListBucket`
 
 For an on-premises immutable copy, run the target on a separate Linux host with ext4 or XFS. Mount it to the backup server through a non-root account, and set `worm: {days: N, chattr: true}`. Lumbung then requires that `chattr +i` actually blocks deletion before it counts the copy as immutable.
 
+## Lumbung compared with restic and Borg
+
+restic and BorgBackup are mature, widely deployed deduplicating backup tools. Lumbung is not trying to replace them as a backup engine. It covers a different gap: **checking that a whole multi-copy setup meets 3-2-1-1-1-0**, and failing loudly when it does not. Both tools can be part of a 3-2-1-1-0 design, but you assemble and audit that design yourself with extra scripts, servers and storage settings.
+
+| | Lumbung 0.1 | restic | Borg 1.4 (stable) |
+|---|---|---|---|
+| Maturity | New, 0.1.0 | Mature, current docs at [0.20.0](https://restic.readthedocs.io/en/stable/) | Mature. Borg 2.0 is still a beta labelled testing only ([SSD Nodes](https://www.ssdnodes.com/learn/restic-vs-borgbackup)) |
+| Encryption | Always on: AES-256-GCM, scrypt-wrapped key | Always on: AES-256-CTR with Poly1305-AES ([restic design](https://restic.readthedocs.io/en/v0.18.1/design.html)) | Chosen at repository creation, unencrypted modes exist ([comparison](https://vpssnaps.com/learn/linux/restic-vs-borg-vs-kopia)) |
+| Chunking | Fixed 4 MiB chunks | Content-defined chunking with Rabin fingerprints ([restic design](https://restic.readthedocs.io/en/v0.18.1/design.html)) | Content-defined chunking with buzhash ([comparison](https://vpssnaps.com/learn/linux/restic-vs-borg-vs-kopia)) |
+| Storage | Local/NAS/USB directory, S3-compatible | Local, SFTP, REST server, S3 and many clouds, rclone ([comparison](https://vpssnaps.com/learn/linux/restic-vs-borg-vs-kopia)) | Local or SSH with `borg serve`. S3/B2 arrive with the 2.0 beta ([Borg 2.0 notes](https://www.borgbackup.org/releases/borg-2.0.html)) |
+| Several copies | One run writes the same snapshot ID to every target | One repository per run. Each extra repository is managed and checked separately ([SSD Nodes](https://www.ssdnodes.com/learn/back-up-to-two-restic-repositories)) | One repository per run |
+| Deletion protection | Sets S3 Object Lock retention on every object and extends it on chunks that new snapshots still use. Software or `chattr +i` WORM for local targets | `rest-server --append-only`. It can write to Object Lock buckets but sets no retention itself ([comparison](https://vpssnaps.com/learn/linux/restic-vs-borg-vs-kopia)). Lock extension is an open proposal ([restic #3195](https://github.com/restic/restic/issues/3195)) | Append-only mode. `prune`/`delete` are still allowed but only mark data as deleted ([borg man page](https://www.mankier.com/1/borg)). Borg 2 replaces this with store permissions such as `no-delete` ([Borg 2.0 notes](https://www.borgbackup.org/releases/borg-2.0.html)) |
+| Offline / air gap | Built-in connect/disconnect hooks. The detach is checked after every job and again at policy time | Done outside the tool (mount scripts, rotation procedure) | Done outside the tool |
+| Integrity check | `structure`, `data`, and `restore-test`, which restores to scratch space and re-hashes every file | `check` covers structure. `--read-data` or `--read-data-subset` also reads the data ([restic guide](https://www.weboke.nl/en/vps-course/backups-with-restic)) | `check --verify-data` does full cryptographic verification ([borg check](https://borgbackup.readthedocs.io/en/stable/usage/check.html)) |
+| Restore when one copy is damaged | Automatic per-chunk fallback to the next copy | Restore from another repository by hand | Restore from another repository by hand |
+| Compliance verdict | `lumbung policy` evaluates each digit and exits 2 on failure. Markdown/JSON audit report | Not built in | Not built in |
+| Browse / mount | `ls` only | FUSE `mount` | FUSE `mount` |
+| Platforms | Linux (Python 3.12+) | Linux, macOS, Windows, BSD ([dayfing.com](https://dayfing.com/writing/backup-3-2-1-restic/)) | Linux, macOS, BSD. Windows only experimentally ([dayfing.com](https://dayfing.com/writing/backup-3-2-1-restic/)) |
+
+### Why the immutability row matters
+
+S3 Object Lock retention starts at upload. Deduplicating tools keep reusing old chunks, so after a while new snapshots depend on chunks whose locks have already expired. A field test with restic on an Object Lock bucket found that once those older packs lapsed and were cleaned up, restoring the latest snapshot recovered only the newest file ([Wardio](https://github.com/Wardio/restic-append-only/blob/main/README.md)). Lumbung handles this by extending retention on every chunk a new snapshot references (see `_refresh_locks` in `engine.py`). Lumbung also refuses to count a lock as immutable until it has probed the bucket's Object Lock configuration.
+
+### Which one to choose
+
+- **restic or Borg**: you need a proven engine at scale, fast content-defined deduplication, FUSE mounts or Windows clients, and you are willing to build and audit the multi-copy, air-gap and restore-drill procedure around it.
+- **Lumbung**: you need one tool that writes every copy, sets and maintains immutability, handles the offline medium, runs real restore tests, and gives auditors a pass/fail result per rule. This suits SPBE or ISO 27001 evidence, for example. The trade-off is a younger codebase with fixed-size chunks and no mount support yet.
+- **Both**: keep restic or Borg as your main engine and use Lumbung as an independent second chain on different code, so a single bug or format problem cannot affect every copy at once.
+
 ## Repository format
 
 ```
