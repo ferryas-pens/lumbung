@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import fnmatch
 import hashlib
@@ -86,37 +87,74 @@ def new_snapshot_id() -> str:
     return now_utc().strftime("%Y%m%dT%H%M%S.%fZ") + "-" + uuid.uuid4().hex[:8]
 
 
-def open_targets(cfg: Config, passphrase: str, names: list[str] | None = None,
-                 connect: bool = True) -> tuple[dict[str, Opened], dict[str, str]]:
+def _detach(target, backend, state: State, connected: bool = True) -> str | None:
+    """Detach one offline target, confirm it is unreachable and record the result.
+
+    Returns a description of the problem, or None. With connected=False (connect itself failed, e.g. the
+    drive is in the vault) a failing disconnect_cmd is expected, so only reachability decides.
+    """
+    problem = None
+    try:
+        backend.disconnect()
+    except Exception as exc:  # noqa: BLE001
+        problem = str(exc) if connected else None
+    try:
+        if backend.attached():
+            problem = problem or "target is still reachable after disconnect_cmd"
+    except Exception as exc:  # noqa: BLE001
+        problem = problem or f"could not confirm detach: {exc}"
+    state.record(target.name, "detach", {"ok": problem is None, "error": problem})
+    return problem
+
+
+def open_targets(cfg: Config, passphrase: str,
+                 names: list[str] | None = None) -> tuple[dict[str, Opened], dict[str, str]]:
+    """Connect and open targets. An offline target that cannot be opened is detached again at once."""
+    state = State(cfg.state_dir)
     opened, errors = {}, {}
     for t in cfg.targets:
         if names and t.name not in names:
             continue
+        backend, connected = None, False
         try:
             backend = build_backend(t.spec)
-            if connect and t.offline:
+            if t.offline:
                 backend.connect()
+            connected = True
             repo = Repository(backend, t.name).open(passphrase)
             opened[t.name] = Opened(t, backend, repo)
-        except Exception as exc:  # noqa: BLE001 - one bad target must not stop the others
+        except BaseException as exc:
+            problem = _detach(t, backend, state, connected) if t.offline and backend else None
+            if not isinstance(exc, Exception):  # Ctrl-C: release the targets opened so far, then stop
+                opened.pop(t.name, None)
+                disconnect_offline(cfg, state, opened)
+                raise
             errors[t.name] = f"{type(exc).__name__}: {exc}"
+            if problem:
+                errors[t.name] += f"; DETACH PROBLEM: {problem}"
     return opened, errors
 
 
 def disconnect_offline(cfg: Config, state: State, opened: dict[str, Opened]) -> dict[str, str]:
     problems = {}
     for name, o in opened.items():
-        if not o.target.offline:
-            continue
-        try:
-            o.backend.disconnect()
-            detached = not o.backend.attached()
-        except Exception as exc:  # noqa: BLE001
-            detached, problems[name] = False, str(exc)
-        if not detached:
-            problems.setdefault(name, "target is still reachable after disconnect_cmd")
-        state.record(name, "detach", {"ok": detached, "error": problems.get(name)})
+        if o.target.offline and (problem := _detach(o.target, o.backend, state)):
+            problems[name] = problem
     return problems
+
+
+@contextlib.contextmanager
+def target_session(cfg: Config, state: State, passphrase: str, names: list[str] | None = None):
+    """Yield (opened, errors, detach_problems) and always detach offline targets, even when the job fails.
+
+    detach_problems is filled in when the block exits.
+    """
+    opened, errors = open_targets(cfg, passphrase, names)
+    detach: dict[str, str] = {}
+    try:
+        yield opened, errors, detach
+    finally:
+        detach.update(disconnect_offline(cfg, state, opened))
 
 
 # --------------------------------------------------------------------------
@@ -125,14 +163,16 @@ def disconnect_offline(cfg: Config, state: State, opened: dict[str, Opened]) -> 
 
 def init_targets(cfg: Config, passphrase: str) -> dict[str, str]:
     """Initialise every target with one shared master key."""
-    results, keys, handles = {}, None, []
+    state = State(cfg.state_dir)
+    results, keys, handles, connected, problems = {}, None, [], set(), {}
     try:
         for t in cfg.targets:
             backend = build_backend(t.spec)
-            if t.offline:
-                backend.connect()
             repo = Repository(backend, t.name)
             handles.append((t, backend, repo))
+            if t.offline:
+                backend.connect()
+                connected.add(t.name)
             if repo.is_initialized():
                 repo.open(passphrase)
                 if keys and keys.key_id != repo.keys.key_id:
@@ -146,8 +186,10 @@ def init_targets(cfg: Config, passphrase: str) -> dict[str, str]:
                 results[t.name] = f"initialised ({backend.describe()}, key {keys.key_id})"
     finally:
         for t, backend, _ in handles:
-            if t.offline:
-                backend.disconnect()
+            if t.offline and (problem := _detach(t, backend, state, t.name in connected)):
+                problems[t.name] = problem
+    if problems:
+        raise BackendError(f"targets are initialised, but offline media was not detached: {problems}")
     return results
 
 
@@ -202,87 +244,86 @@ def backup(cfg: Config, passphrase: str, tags: list[str] | None = None,
         raise BackupError(f"verify level must be one of {VERIFY_LEVELS}")
     with state.exclusive():
         _hook(cfg, "pre_backup")
-        opened, errors = open_targets(cfg, passphrase, targets)
-        if not opened:
-            _hook_failure(cfg, errors)
-            raise BackupError(f"no target could be opened: {errors}")
-        live = dict(opened)
-        sid = new_snapshot_id()
-        started = time.monotonic()
-        entries, new_chunks = [], {n: set() for n in live}
-        stats = {"files": 0, "dirs": 0, "symlinks": 0, "bytes": 0, "changed_during_backup": 0}
-        for path in scan(cfg.sources, cfg.exclude):
-            st = os.lstat(path)
-            entry = {"path": _rel(path), "mode": stat.S_IMODE(st.st_mode), "mtime": st.st_mtime,
-                     "uid": st.st_uid, "gid": st.st_gid}
-            if stat.S_ISLNK(st.st_mode):
-                entry.update(type="symlink", target=os.readlink(path))
-                stats["symlinks"] += 1
-            elif stat.S_ISDIR(st.st_mode):
-                entry["type"] = "dir"
-                stats["dirs"] += 1
-            elif stat.S_ISREG(st.st_mode):
-                digest, chunks, size = hashlib.sha256(), [], 0
+        with target_session(cfg, state, passphrase, targets) as (opened, errors, detach):
+            if not opened:
+                _hook_failure(cfg, errors)
+                raise BackupError(f"no target could be opened: {errors}")
+            live = dict(opened)
+            sid = new_snapshot_id()
+            started = time.monotonic()
+            entries, new_chunks = [], {n: set() for n in live}
+            stats = {"files": 0, "dirs": 0, "symlinks": 0, "bytes": 0, "changed_during_backup": 0}
+            for path in scan(cfg.sources, cfg.exclude):
+                st = os.lstat(path)
+                entry = {"path": _rel(path), "mode": stat.S_IMODE(st.st_mode), "mtime": st.st_mtime,
+                         "uid": st.st_uid, "gid": st.st_gid}
+                if stat.S_ISLNK(st.st_mode):
+                    entry.update(type="symlink", target=os.readlink(path))
+                    stats["symlinks"] += 1
+                elif stat.S_ISDIR(st.st_mode):
+                    entry["type"] = "dir"
+                    stats["dirs"] += 1
+                elif stat.S_ISREG(st.st_mode):
+                    digest, chunks, size = hashlib.sha256(), [], 0
+                    try:
+                        fh = open(path, "rb")
+                    except OSError as exc:
+                        errors[f"read:{path}"] = str(exc)
+                        continue
+                    with fh:
+                        while data := fh.read(CHUNK_SIZE):
+                            digest.update(data)
+                            size += len(data)
+                            cid = None
+                            for name, o in list(live.items()):
+                                try:
+                                    cid, is_new = o.repo.put_chunk(data, cid)
+                                    if is_new:
+                                        new_chunks[name].add(cid)
+                                except Exception as exc:  # noqa: BLE001
+                                    errors[name] = f"write failed: {exc}"
+                                    del live[name]
+                            if not live:
+                                raise BackupError(f"all targets failed: {errors}")
+                            chunks.append(cid)
+                    after = os.lstat(path)
+                    if after.st_mtime != st.st_mtime or after.st_size != size:
+                        stats["changed_during_backup"] += 1
+                    entry.update(type="file", size=size, sha256=digest.hexdigest(), chunks=chunks)
+                    stats["files"] += 1
+                    stats["bytes"] += size
+                else:
+                    continue  # sockets, fifos and devices are skipped on purpose
+                entries.append(entry)
+            manifest = {"id": sid, "time": now_utc().isoformat(), "host": socket.gethostname(),
+                        "sources": cfg.sources, "tags": tags or [], "version": __version__,
+                        "stats": stats, "files": entries}
+            results = {}
+            for name, o in list(live.items()):
                 try:
-                    fh = open(path, "rb")
-                except OSError as exc:
-                    errors[f"read:{path}"] = str(exc)
-                    continue
-                with fh:
-                    while data := fh.read(CHUNK_SIZE):
-                        digest.update(data)
-                        size += len(data)
-                        cid = None
-                        for name, o in list(live.items()):
-                            try:
-                                cid, is_new = o.repo.put_chunk(data, cid)
-                                if is_new:
-                                    new_chunks[name].add(cid)
-                            except Exception as exc:  # noqa: BLE001
-                                errors[name] = f"write failed: {exc}"
-                                del live[name]
-                        if not live:
-                            raise BackupError(f"all targets failed: {errors}")
-                        chunks.append(cid)
-                after = os.lstat(path)
-                if after.st_mtime != st.st_mtime or after.st_size != size:
-                    stats["changed_during_backup"] += 1
-                entry.update(type="file", size=size, sha256=digest.hexdigest(), chunks=chunks)
-                stats["files"] += 1
-                stats["bytes"] += size
-            else:
-                continue  # sockets, fifos and devices are skipped on purpose
-            entries.append(entry)
-        manifest = {"id": sid, "time": now_utc().isoformat(), "host": socket.gethostname(),
-                    "sources": cfg.sources, "tags": tags or [], "version": __version__,
-                    "stats": stats, "files": entries}
-        results = {}
-        for name, o in list(live.items()):
-            try:
-                o.repo.put_snapshot(manifest)
-                cids = {c for e in entries for c in e.get("chunks", [])}
-                ext = _refresh_locks(o, state, cids, new_chunks[name], [f"snapshots/{sid}", "config"])
-                imm = o.backend.immutability()
-                rec = {"status": "ok", "snapshot": sid, "new_chunks": len(new_chunks[name]),
-                       "locks_extended": ext,
-                       "immutability": {"level": imm.level, "enforced": imm.enforced,
-                                        "storage_enforced": imm.storage_enforced}}
-                state.record(name, "backup", rec)
-                results[name] = rec
-            except Exception as exc:  # noqa: BLE001
-                errors[name] = f"snapshot write failed: {exc}"
-                del live[name]
-        for name, err in errors.items():
-            if name in opened or name in {t.name for t in cfg.targets}:
-                state.record(name, "backup", {"status": "failed", "error": err, "snapshot": sid})
-        verify = {}
-        if verify_level != "none":
-            for name, o in live.items():
-                res = verify_repo(o.repo, sid, verify_level, cfg.verify.get("sample_percent", 100),
-                                  scratch=cfg.verify.get("scratch_dir"))
-                state.record(name, "verify", res.as_dict())
-                verify[name] = res.as_dict()
-        detach = disconnect_offline(cfg, state, opened)
+                    o.repo.put_snapshot(manifest)
+                    cids = {c for e in entries for c in e.get("chunks", [])}
+                    ext = _refresh_locks(o, state, cids, new_chunks[name], [f"snapshots/{sid}", "config"])
+                    imm = o.backend.immutability()
+                    rec = {"status": "ok", "snapshot": sid, "new_chunks": len(new_chunks[name]),
+                           "locks_extended": ext,
+                           "immutability": {"level": imm.level, "enforced": imm.enforced,
+                                            "storage_enforced": imm.storage_enforced}}
+                    state.record(name, "backup", rec)
+                    results[name] = rec
+                except Exception as exc:  # noqa: BLE001
+                    errors[name] = f"snapshot write failed: {exc}"
+                    del live[name]
+            for name, err in errors.items():
+                if name in opened or name in {t.name for t in cfg.targets}:
+                    state.record(name, "backup", {"status": "failed", "error": err, "snapshot": sid})
+            verify = {}
+            if verify_level != "none":
+                for name, o in live.items():
+                    res = verify_repo(o.repo, sid, verify_level, cfg.verify.get("sample_percent", 100),
+                                      scratch=cfg.verify.get("scratch_dir"))
+                    state.record(name, "verify", res.as_dict())
+                    verify[name] = res.as_dict()
         report = {"snapshot": sid, "seconds": round(time.monotonic() - started, 2), "stats": stats,
                   "targets": results, "errors": errors, "verify": verify, "detach_problems": detach}
         failed = bool(errors) or any(v["errors"] for v in verify.values()) or bool(detach)
@@ -385,34 +426,33 @@ def verify(cfg: Config, passphrase: str, targets: list[str] | None, level: str,
     sample = cfg.verify.get("sample_percent", 100) if sample_percent is None else sample_percent
     out = {}
     with state.exclusive():
-        opened, errors = open_targets(cfg, passphrase, targets)
-        for name, err in errors.items():
-            state.record(name, "verify", {"level": level, "errors": 1, "error_samples": [err],
-                                          "snapshot": None})
-            out[name] = {"errors": 1, "error_samples": [err]}
-        for name, o in opened.items():
-            try:
-                snaps = o.repo.list_snapshots() if snapshot == "all" else [o.repo.resolve(snapshot)]
-            except RepositoryError as exc:
-                rec = {"level": level, "errors": 1, "error_samples": [str(exc)], "snapshot": None}
+        with target_session(cfg, state, passphrase, targets) as (opened, errors, _):
+            for name, err in errors.items():
+                state.record(name, "verify", {"level": level, "errors": 1, "error_samples": [err],
+                                              "snapshot": None})
+                out[name] = {"errors": 1, "error_samples": [err]}
+            for name, o in opened.items():
+                try:
+                    snaps = o.repo.list_snapshots() if snapshot == "all" else [o.repo.resolve(snapshot)]
+                except RepositoryError as exc:
+                    rec = {"level": level, "errors": 1, "error_samples": [str(exc)], "snapshot": None}
+                    state.record(name, "verify", rec)
+                    out[name] = rec
+                    continue
+                agg = None
+                for sid in snaps:
+                    r = verify_repo(o.repo, sid, level, sample, scratch=cfg.verify.get("scratch_dir"))
+                    if agg is None:
+                        agg = r
+                    else:
+                        agg.files_checked += r.files_checked
+                        agg.chunks_checked += r.chunks_checked
+                        agg.errors += r.errors
+                        agg.seconds += r.seconds
+                        agg.snapshot = r.snapshot
+                rec = agg.as_dict() | {"snapshots_checked": len(snaps)}
                 state.record(name, "verify", rec)
                 out[name] = rec
-                continue
-            agg = None
-            for sid in snaps:
-                r = verify_repo(o.repo, sid, level, sample, scratch=cfg.verify.get("scratch_dir"))
-                if agg is None:
-                    agg = r
-                else:
-                    agg.files_checked += r.files_checked
-                    agg.chunks_checked += r.chunks_checked
-                    agg.errors += r.errors
-                    agg.seconds += r.seconds
-                    agg.snapshot = r.snapshot
-            rec = agg.as_dict() | {"snapshots_checked": len(snaps)}
-            state.record(name, "verify", rec)
-            out[name] = rec
-        disconnect_offline(cfg, state, opened)
     return out
 
 
@@ -529,8 +569,7 @@ def restore(cfg: Config, passphrase: str, snapshot: str, dest: str, source: str 
             include: list[str] | None = None, overwrite: bool = False) -> dict:
     state = State(cfg.state_dir)
     names = None if source == "auto" else [source]
-    opened, errors = open_targets(cfg, passphrase, names)
-    try:
+    with target_session(cfg, state, passphrase, names) as (opened, errors, _):
         ordered = sorted(opened.values(), key=lambda o: o.target.priority)
         manifest, sid, used = None, None, None
         for o in ordered:
@@ -546,8 +585,6 @@ def restore(cfg: Config, passphrase: str, snapshot: str, dest: str, source: str 
         out = restore_snapshot(repos, manifest, dest, include=include, overwrite=overwrite)
         out.update(snapshot=sid, manifest_from=used, target_errors=errors)
         return out
-    finally:
-        disconnect_offline(cfg, state, opened)
 
 
 # --------------------------------------------------------------------------
@@ -581,44 +618,43 @@ def prune(cfg: Config, passphrase: str, targets: list[str] | None = None, dry_ru
     state = State(cfg.state_dir)
     out = {}
     with state.exclusive():
-        opened, errors = open_targets(cfg, passphrase, targets)
-        for name, o in opened.items():
-            rules = {**cfg.retention, **(o.target.spec.get("retention") or {})}
-            snaps = o.repo.list_snapshots()
-            keep = select_keep(snaps, rules)
-            removed, locked = [], []
-            for sid in snaps:
-                if sid in keep:
-                    continue
-                if dry_run:
-                    removed.append(sid)
-                    continue
-                try:
-                    o.repo.delete_snapshot(sid)
-                    removed.append(sid)
-                except ImmutableViolation:
-                    locked.append(sid)
-            survivors = sorted(keep) if dry_run else [s for s in snaps if s not in removed]
-            referenced = set()
-            for sid in survivors:
-                referenced |= {c for e in o.repo.load_snapshot(sid)["files"] for c in e.get("chunks", [])}
-            garbage = o.repo.all_chunks() - referenced
-            freed, chunk_locked = 0, 0
-            for cid in sorted(garbage):
-                if dry_run:
-                    freed += 1
-                    continue
-                try:
-                    o.repo.delete_chunk(cid)
-                    freed += 1
-                except ImmutableViolation:
-                    chunk_locked += 1
-            rec = {"kept": len(keep), "removed": removed, "locked_snapshots": locked,
-                   "chunks_removed": freed, "chunks_locked": chunk_locked, "dry_run": dry_run}
-            if not dry_run:
-                state.record(name, "prune", {k: v if not isinstance(v, list) else len(v) for k, v in rec.items()})
-            out[name] = rec
-        for name, err in errors.items():
-            out[name] = {"error": err}
-        disconnect_offline(cfg, state, opened)
+        with target_session(cfg, state, passphrase, targets) as (opened, errors, _):
+            for name, o in opened.items():
+                rules = {**cfg.retention, **(o.target.spec.get("retention") or {})}
+                snaps = o.repo.list_snapshots()
+                keep = select_keep(snaps, rules)
+                removed, locked = [], []
+                for sid in snaps:
+                    if sid in keep:
+                        continue
+                    if dry_run:
+                        removed.append(sid)
+                        continue
+                    try:
+                        o.repo.delete_snapshot(sid)
+                        removed.append(sid)
+                    except ImmutableViolation:
+                        locked.append(sid)
+                survivors = sorted(keep) if dry_run else [s for s in snaps if s not in removed]
+                referenced = set()
+                for sid in survivors:
+                    referenced |= {c for e in o.repo.load_snapshot(sid)["files"] for c in e.get("chunks", [])}
+                garbage = o.repo.all_chunks() - referenced
+                freed, chunk_locked = 0, 0
+                for cid in sorted(garbage):
+                    if dry_run:
+                        freed += 1
+                        continue
+                    try:
+                        o.repo.delete_chunk(cid)
+                        freed += 1
+                    except ImmutableViolation:
+                        chunk_locked += 1
+                rec = {"kept": len(keep), "removed": removed, "locked_snapshots": locked,
+                       "chunks_removed": freed, "chunks_locked": chunk_locked, "dry_run": dry_run}
+                if not dry_run:
+                    state.record(name, "prune", {k: v if not isinstance(v, list) else len(v) for k, v in rec.items()})
+                out[name] = rec
+            for name, err in errors.items():
+                out[name] = {"error": err}
     return out

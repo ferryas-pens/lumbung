@@ -131,7 +131,7 @@ restic and BorgBackup are mature, widely deployed deduplicating backup tools. Lu
 
 | | Lumbung 0.1 | restic | Borg 1.4 (stable) |
 |---|---|---|---|
-| Maturity | New, 0.1.0 | Mature, current docs at [0.20.0](https://restic.readthedocs.io/en/stable/) | Mature. Borg 2.0 is still a beta labelled testing only ([SSD Nodes](https://www.ssdnodes.com/learn/restic-vs-borgbackup)) |
+| Maturity | New, 0.1.1 | Mature, current docs at [0.20.0](https://restic.readthedocs.io/en/stable/) | Mature. Borg 2.0 is still a beta labelled testing only ([SSD Nodes](https://www.ssdnodes.com/learn/restic-vs-borgbackup)) |
 | Encryption | Always on: AES-256-GCM, scrypt-wrapped key | Always on: AES-256-CTR with Poly1305-AES ([restic design](https://restic.readthedocs.io/en/v0.18.1/design.html)) | Chosen at repository creation, unencrypted modes exist ([comparison](https://vpssnaps.com/learn/linux/restic-vs-borg-vs-kopia)) |
 | Chunking | Fixed 4 MiB chunks | Content-defined chunking with Rabin fingerprints ([restic design](https://restic.readthedocs.io/en/v0.18.1/design.html)) | Content-defined chunking with buzhash ([comparison](https://vpssnaps.com/learn/linux/restic-vs-borg-vs-kopia)) |
 | Storage | Local/NAS/USB directory, S3-compatible | Local, SFTP, REST server, S3 and many clouds, rclone ([comparison](https://vpssnaps.com/learn/linux/restic-vs-borg-vs-kopia)) | Local or SSH with `borg serve`. S3/B2 arrive with the 2.0 beta ([Borg 2.0 notes](https://www.borgbackup.org/releases/borg-2.0.html)) |

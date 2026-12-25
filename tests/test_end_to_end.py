@@ -137,8 +137,8 @@ def test_policy_fails_without_offline_and_immutable(make_config):
 def test_offline_left_attached_does_not_count(make_config, tmp_path):
     cfg = make_config()
     usb = cfg.target("usb")
-    usb.spec["offline"]["disconnect_cmd"] = "true"  # operator forgot to unplug the drive
     engine.init_targets(cfg, PW)
+    usb.spec["offline"]["disconnect_cmd"] = "true"  # operator forgot to unplug the drive
     rep = engine.backup(cfg, PW)
     assert rep["status"] == "failed" and "usb" in rep["detach_problems"]
     rule = {r["title"]: r for r in policy.evaluate(cfg)["rules"]}["offline / air-gapped copy"]
@@ -221,3 +221,76 @@ def test_chunk_key_layout():
 def test_snapshot_ids_sort_chronologically_within_one_second():
     ids = [engine.new_snapshot_id() for _ in range(50)]
     assert sorted(ids) == ids
+
+
+def _usb_detached(cfg, tmp_path) -> bool:
+    recorded = engine.State(cfg.state_dir).target("usb")["detach"]["ok"]
+    return recorded and not os.path.lexists(tmp_path / "usb-mount")
+
+
+@pytest.mark.parametrize("args", [["backup"], ["verify"], ["snapshots"], ["ls"], ["prune"], ["restore", "--to", "R"]])
+def test_offline_detached_when_passphrase_is_wrong(make_config, tmp_path, monkeypatch, args):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="none")
+    monkeypatch.setenv("LUMBUNG_PASSPHRASE", "wrong")
+    args = [str(tmp_path / "r") if a == "R" else a for a in args]
+    res = CliRunner().invoke(main, ["-c", str(cfg.path), *args])
+    assert "WrongPassphrase" in res.output
+    assert _usb_detached(cfg, tmp_path)
+
+
+def test_offline_detached_when_job_crashes(make_config, tmp_path, monkeypatch):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="none")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("boom")
+
+    def interrupt(*_a, **_k):
+        raise KeyboardInterrupt
+
+    for attr, fn, job in [
+        ("scan", boom, lambda: engine.backup(cfg, PW)),
+        ("scan", interrupt, lambda: engine.backup(cfg, PW)),
+        ("verify_repo", boom, lambda: engine.verify(cfg, PW, None, "data")),
+        ("select_keep", boom, lambda: engine.prune(cfg, PW)),
+        ("restore_snapshot", boom, lambda: engine.restore(cfg, PW, "latest", str(tmp_path / "r"))),
+    ]:
+        with monkeypatch.context() as m:
+            m.setattr(engine, attr, fn)
+            with pytest.raises((RuntimeError, KeyboardInterrupt)):
+                job()
+        assert _usb_detached(cfg, tmp_path), attr
+    cfg.sources.append(str(tmp_path / "missing"))
+    with pytest.raises(engine.BackupError, match="does not exist"):
+        engine.backup(cfg, PW)
+    assert _usb_detached(cfg, tmp_path)
+
+
+def test_failed_open_reports_detach_problem(make_config, tmp_path):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    cfg.target("usb").spec["offline"]["disconnect_cmd"] = "echo busy >&2; false"
+    opened, errors = engine.open_targets(cfg, "wrong")
+    assert not opened and "DETACH PROBLEM" in errors["usb"]
+    assert not engine.State(cfg.state_dir).target("usb")["detach"]["ok"]
+
+
+def test_absent_drive_is_not_a_detach_problem(make_config, tmp_path):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW)
+    cfg.target("usb").spec["offline"].update(connect_cmd="false", disconnect_cmd="false")  # drive is in the vault
+    rep = engine.backup(cfg, PW)
+    assert "usb" in rep["errors"] and "DETACH PROBLEM" not in rep["errors"]["usb"]
+    assert set(rep["targets"]) == {"nas", "cloud"}
+    assert _usb_detached(cfg, tmp_path)
+
+
+def test_init_detaches_and_reports_problem(make_config, tmp_path):
+    cfg = make_config()
+    cfg.target("usb").spec["offline"]["disconnect_cmd"] = "true"
+    with pytest.raises(engine.BackendError, match="not detached"):
+        engine.init_targets(cfg, PW)

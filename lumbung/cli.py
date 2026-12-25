@@ -44,7 +44,11 @@ def _cfg(ctx):
 def init(ctx):
     """Initialise every configured target with one shared master key."""
     cfg, pw = _cfg(ctx)
-    for name, msg in engine.init_targets(cfg, pw).items():
+    try:
+        results = engine.init_targets(cfg, pw)
+    except engine.BackendError as exc:
+        raise click.ClickException(str(exc)) from exc
+    for name, msg in results.items():
         click.echo(f"{name}: {msg}")
 
 
