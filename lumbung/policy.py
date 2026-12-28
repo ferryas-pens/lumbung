@@ -69,6 +69,8 @@ def assess_target(cfg: Config, t, state: State, probe: bool = True) -> TargetHea
         problems.append(f"last backup {b.get('status', 'never ran')}" + (f": {b['error']}" if b.get("error") else ""))
     elif b_age is not None and b_age > max_age:
         problems.append(f"last backup is {b_age:.0f} h old (limit {max_age} h)")
+    if b.get("unreadable"):
+        problems.append(f"last backup skipped {b['unreadable']} unreadable path(s)")
     v_age = _age_hours(v.get("time"))
     if not v:
         problems.append("never verified")
@@ -79,11 +81,19 @@ def assess_target(cfg: Config, t, state: State, probe: bool = True) -> TargetHea
             problems.append(f"last verification is {v_age:.0f} h old (limit {pol['max_verify_age_hours']} h)")
         if pol["require_restore_test"] and v.get("level") != "restore-test":
             problems.append(f"last verification level is {v.get('level')!r}, a restore-test is required")
+        elif pol["require_restore_test"] and v.get("sample_percent", 100) < pol["min_restore_sample_percent"]:
+            problems.append(f"last restore-test covered a {v['sample_percent']:g}% sample "
+                            f"(minimum {pol['min_restore_sample_percent']:g}%)")
         if b.get("snapshot") and v.get("snapshot") and v["snapshot"] < b["snapshot"]:
             problems.append("latest snapshot has not been verified yet")
 
     imm_level, immutable = "none", False
-    if probe:
+    rec_imm = b.get("immutability") or {}
+    rec_immutable = bool(rec_imm.get("storage_enforced" if pol["require_storage_enforced_immutability"]
+                                     else "enforced"))
+    if not probe:
+        imm_level, immutable = (rec_imm.get("level") or "none") + " (recorded, not probed)", rec_immutable
+    else:
         try:
             backend = build_backend(t.spec)
             if not t.offline or backend.attached():
@@ -94,10 +104,8 @@ def assess_target(cfg: Config, t, state: State, probe: bool = True) -> TargetHea
                     warnings.append(f"immutability is {st.level} only: {st.detail}")
             else:
                 # Detached air-gapped medium: use what was attested during the last job.
-                rec_imm = b.get("immutability") or {}
                 imm_level = (rec_imm.get("level") or "none") + " (attested while attached)"
-                immutable = (rec_imm.get("storage_enforced") if pol["require_storage_enforced_immutability"]
-                             else rec_imm.get("enforced")) or False
+                immutable = rec_immutable
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"cannot probe target: {exc}")
 

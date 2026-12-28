@@ -31,9 +31,19 @@ def main(ctx, config_path):
     ctx.obj = {"config_path": config_path}
 
 
-def _cfg(ctx):
+def _load(ctx):
     try:
-        cfg = load(ctx.obj["config_path"])
+        return load(ctx.obj["config_path"])
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _cfg(ctx, targets=()):
+    """Load the configuration and passphrase, and reject target names that are not configured."""
+    cfg = _load(ctx)
+    try:
+        for name in targets:
+            cfg.target(name)
         return cfg, cfg.passphrase()
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -61,7 +71,7 @@ def init(ctx):
 @click.pass_context
 def backup(ctx, tag, verify_level, targets, as_json):
     """Back up all sources to every target, verify, then detach offline media."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, targets)
     try:
         rep = engine.backup(cfg, pw, list(tag), verify_level, list(targets) or None)
     except (engine.BackupError, LockBusy) as exc:
@@ -95,7 +105,7 @@ def backup(ctx, tag, verify_level, targets, as_json):
 @click.pass_context
 def verify(ctx, targets, level, snapshot, sample, as_json):
     """Prove backups are restorable (the '0' in 3-2-1-1-1-0)."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, targets)
     try:
         out = engine.verify(cfg, pw, list(targets) or None, level, snapshot, sample)
     except LockBusy as exc:
@@ -122,7 +132,7 @@ def verify(ctx, targets, level, snapshot, sample, as_json):
 @click.pass_context
 def restore(ctx, snapshot, dest, source, include, overwrite, as_json):
     """Restore a snapshot into a directory (never in place unless you point --to there)."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, () if source == "auto" else [source])
     try:
         out = engine.restore(cfg, pw, snapshot, dest, source, list(include) or None, overwrite)
     except Exception as exc:
@@ -145,23 +155,21 @@ def restore(ctx, snapshot, dest, source, include, overwrite, as_json):
 @click.pass_context
 def snapshots(ctx, targets, as_json):
     """List snapshots on each target."""
-    cfg, pw = _cfg(ctx)
-    opened, errors = engine.open_targets(cfg, pw, list(targets) or None)
-    try:
+    cfg, pw = _cfg(ctx, targets)
+    with engine.reader_session(cfg, engine.State(cfg.state_dir), pw, list(targets) or None) as (opened, errors, _):
         out = {n: o.repo.list_snapshots() for n, o in opened.items()}
         out.update({n: {"error": e} for n, e in errors.items()})
-    finally:
-        engine.disconnect_offline(cfg, engine.State(cfg.state_dir), opened)
 
     def human(o):
         for n, s in o.items():
             if isinstance(s, dict):
-                click.echo(f"{n}: ERROR {s['error']}")
+                click.echo(f"{n}: ERROR {s['error']}", err=True)
                 continue
             click.echo(f"{n}: {len(s)} snapshot(s)")
             for sid in s:
                 click.echo(f"  {sid}")
     _emit(out, as_json, human)
+    sys.exit(EXIT_ERROR if errors else EXIT_OK)
 
 
 @main.command("ls")
@@ -170,19 +178,17 @@ def snapshots(ctx, targets, as_json):
 @click.pass_context
 def ls_cmd(ctx, snapshot, target):
     """List files in a snapshot."""
-    cfg, pw = _cfg(ctx)
-    opened, errors = engine.open_targets(cfg, pw, [target] if target else None)
-    try:
+    cfg, pw = _cfg(ctx, [target] if target else ())
+    names = [target] if target else None
+    with engine.reader_session(cfg, engine.State(cfg.state_dir), pw, names) as (opened, errors, _):
         if not opened:
             raise click.ClickException(f"no target available: {errors}")
-        o = sorted(opened.values(), key=lambda x: x.target.priority)[0]
+        o = min(opened.values(), key=lambda x: x.target.priority)
         m = o.repo.load_snapshot(o.repo.resolve(snapshot))
         click.echo(f"# {m['id']} from {o.target.name}, host {m['host']}, {m['time']}")
         for e in m["files"]:
             size = e.get("size", "")
             click.echo(f"{e['type']:7} {oct(e['mode'])[2:]:>4} {size!s:>12}  /{e['path']}")
-    finally:
-        engine.disconnect_offline(cfg, engine.State(cfg.state_dir), opened)
 
 
 @main.command()
@@ -192,18 +198,22 @@ def ls_cmd(ctx, snapshot, target):
 @click.pass_context
 def prune(ctx, targets, dry_run, as_json):
     """Apply retention; locked (immutable) objects are skipped, never forced."""
-    cfg, pw = _cfg(ctx)
-    out = engine.prune(cfg, pw, list(targets) or None, dry_run)
+    cfg, pw = _cfg(ctx, targets)
+    try:
+        out = engine.prune(cfg, pw, list(targets) or None, dry_run)
+    except LockBusy as exc:
+        raise click.ClickException(str(exc)) from exc
 
     def human(o):
         for n, r in o.items():
             if "error" in r:
-                click.echo(f"{n}: ERROR {r['error']}")
+                click.echo(f"{n}: ERROR {r['error']}", err=True)
                 continue
             click.echo(f"{n}: keep {r['kept']}, {'would remove' if dry_run else 'removed'} "
                        f"{len(r['removed'])} snapshot(s) and {r['chunks_removed']} chunk(s); "
                        f"locked: {len(r['locked_snapshots'])} snapshot(s), {r['chunks_locked']} chunk(s)")
     _emit(out, as_json, human)
+    sys.exit(EXIT_ERROR if any("error" in r for r in out.values()) else EXIT_OK)
 
 
 @main.command("policy")
@@ -212,11 +222,7 @@ def prune(ctx, targets, dry_run, as_json):
 @click.pass_context
 def policy_cmd(ctx, as_json, no_probe):
     """Evaluate 3-2-1-1-1-0 compliance. Exit code 2 when not compliant."""
-    try:
-        cfg = load(ctx.obj["config_path"])
-    except ConfigError as exc:
-        raise click.ClickException(str(exc)) from exc
-    res = policy.evaluate(cfg, probe=not no_probe)
+    res = policy.evaluate(_load(ctx), probe=not no_probe)
     if as_json:
         click.echo(json.dumps(res, indent=2, default=str))
     else:
@@ -237,8 +243,7 @@ def policy_cmd(ctx, as_json, no_probe):
 @click.pass_context
 def report(ctx, fmt, output):
     """Write an audit-ready compliance report."""
-    cfg = load(ctx.obj["config_path"])
-    res = policy.evaluate(cfg)
+    res = policy.evaluate(_load(ctx))
     text = policy.to_markdown(res) if fmt == "md" else json.dumps(res, indent=2, default=str)
     if output:
         with open(output, "w") as fh:

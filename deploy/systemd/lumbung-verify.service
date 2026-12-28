@@ -1,10 +1,11 @@
 [Unit]
-Description=Lumbung full restore test of every snapshot on every target
+Description=Lumbung data check of every snapshot and full restore test of the latest
 
 [Service]
 Type=oneshot
 Environment=LUMBUNG_CONFIG=/etc/lumbung/lumbung.yaml
-ExecStart=/usr/local/bin/lumbung verify --level restore-test --snapshot latest --sample 100
+# The restore test runs last: the policy judges each target by its latest verification.
 ExecStart=/usr/local/bin/lumbung verify --level data --snapshot all
+ExecStart=/usr/local/bin/lumbung verify --level restore-test --snapshot latest --sample 100
 ExecStartPost=/usr/local/bin/lumbung report -o /var/lib/lumbung/report.md
 PrivateTmp=true

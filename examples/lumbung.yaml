@@ -69,7 +69,7 @@ targets:
 
 verify:
   after_backup: restore-test       # none | structure | data | restore-test
-  sample_percent: 100              # lower for very large data sets; weekly full run recommended
+  sample_percent: 100              # below policy.min_restore_sample_percent the copy does not count
   # scratch_dir: /var/tmp/lumbung  # where restore tests write temporary files
 
 retention:
@@ -88,6 +88,7 @@ policy:
   min_offline: 1
   max_errors: 0
   require_restore_test: true
+  min_restore_sample_percent: 100  # lower it only if you accept a sampled restore test as proof
   max_backup_age_hours: 26
   max_verify_age_hours: 168
   offline_max_backup_age_hours: 192

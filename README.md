@@ -15,7 +15,7 @@ The widely cited 3-2-1-1-0 rule asks for three copies, two media types, one off-
 | 1 | One off-site copy | Healthy targets whose `site` differs from `production.site`. |
 | 1 | One immutable copy | Retention lock that the **storage** enforces and Lumbung probes live: S3 Object Lock (COMPLIANCE/GOVERNANCE) or `chattr +i` on a hardened Linux repository. A software-only lock is reported but not counted. |
 | 1 | One offline / air-gapped copy | Target with `connect_cmd`/`disconnect_cmd`. It must be verifiably unreachable after every job and still unreachable when the policy is checked. |
-| 0 | Zero errors | The latest verification on every target must be a full **restore test** with zero errors. Checksums alone are not enough. |
+| 0 | Zero errors | The latest verification on every target must be a full **restore test** with zero errors. Checksums alone are not enough, and neither is a sampled restore test unless you lower `min_restore_sample_percent`. |
 
 `lumbung policy` exits with code **2** when any rule fails, so it can gate monitoring, CI, or an audit pipeline.
 
@@ -88,8 +88,8 @@ Paths inside a snapshot are absolute paths without the leading slash. To restore
 | `backup [--tag T] [--verify LEVEL] [--target N]` | Back up, verify, and detach offline media. Exits 1 on any failure. |
 | `verify [--level L] [--snapshot latest\|all\|ID] [--sample P]` | Prove that copies are restorable. |
 | `restore SNAPSHOT --to DIR [--from N] [--include P] [--overwrite]` | Restore with integrity checks. |
-| `snapshots`, `ls SNAPSHOT` | Inventory. |
-| `prune [--dry-run]` | Apply retention and remove unreferenced chunks. Locked objects are skipped. |
+| `snapshots`, `ls SNAPSHOT` | Inventory. `snapshots` exits 1 if a target cannot be opened. |
+| `prune [--dry-run]` | Apply retention and remove unreferenced chunks. Locked objects are skipped. Exits 1 if a target cannot be opened. |
 | `policy [--json] [--no-probe]` | Evaluate 3-2-1-1-1-0. Exit code 2 when not compliant. |
 | `report [--format md\|json] [-o FILE]` | Audit report. |
 
@@ -170,7 +170,8 @@ snapshots/<snap-id>     same envelope around the JSON manifest (paths, modes, si
 - The air gap can only be as strong as the procedure around it. Lumbung checks that the medium is unreachable after each job and at policy time, but someone still has to unplug it or carry it to the vault.
 - **A forced stop can leave the offline drive attached.** Lumbung detaches the drive when a job finishes, fails or is interrupted with Ctrl-C, but not when the process is killed from outside, for example by `systemctl stop`, `kill` or the out-of-memory killer. After a forced stop, run `lumbung policy` (without `--no-probe`). If it reports the drive as attached, run your `disconnect_cmd` by hand.
 - The S3 backend stores one object per chunk. That suits up to about a few TB. Pack files are on the roadmap for larger data sets.
-- Files are read in full on every run (deduplication avoids re-uploading them, not re-reading them). Changes made during the read are counted and reported. For databases, use a `pre_backup` dump hook.
+- Files are read in full on every run (deduplication avoids re-uploading them, not re-reading them). Files changed or removed during the run are counted and reported. A path that cannot be read fails the job, and the policy does not count that backup. For databases, use a `pre_backup` dump hook.
+- While another job is running, `restore`, `snapshots` and `ls` use only the online targets, so they cannot detach a drive that job is writing to. A restore that uses an offline drive holds the job lock, so a backup started meanwhile fails with `another Lumbung job is running`.
 - Owners are restored only when running as root. ACLs and extended attributes are not captured yet.
 
 ## Development
