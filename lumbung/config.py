@@ -77,9 +77,12 @@ class Config:
             return env
         if self.raw.get("passphrase_file"):
             pf = Path(self.raw["passphrase_file"]).expanduser()
-            if pf.stat().st_mode & 0o077:
-                raise ConfigError(f"{pf} must not be readable by group/others (chmod 600)")
-            return pf.read_text().strip()
+            try:
+                if pf.stat().st_mode & 0o077:
+                    raise ConfigError(f"{pf} must not be readable by group/others (chmod 600)")
+                return pf.read_text().strip()
+            except OSError as exc:
+                raise ConfigError(f"passphrase_file {pf} cannot be read: {exc.strerror}") from exc
         if self.raw.get("passphrase_command"):
             out = subprocess.run(self.raw["passphrase_command"], shell=True, capture_output=True, text=True)
             if out.returncode != 0:
@@ -94,6 +97,12 @@ def load(path: str | os.PathLike) -> Config:
         raw = yaml.safe_load(p.read_text()) or {}
     except FileNotFoundError as exc:
         raise ConfigError(f"config file {p} not found") from exc
+    except OSError as exc:
+        raise ConfigError(f"config file {p} cannot be read: {exc.strerror}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"config file {p} is not valid YAML: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"config file {p} must contain a YAML mapping")
     prod = raw.get("production", {})
     if not raw.get("sources"):
         raise ConfigError("'sources' must list at least one path")

@@ -23,7 +23,7 @@ from .backends import Backend, BackendError, ImmutableViolation, build_backend, 
 from .config import Config, Target
 from .crypto import IntegrityError, Keys
 from .repo import CHUNK_SIZE, Repository, RepositoryError, chunk_key
-from .state import State
+from .state import LockBusy, State
 
 VERIFY_LEVELS = ("none", "structure", "data", "restore-test")
 
@@ -159,6 +159,30 @@ def target_session(cfg: Config, state: State, passphrase: str, names: list[str] 
         detach.update(disconnect_offline(cfg, state, opened))
 
 
+@contextlib.contextmanager
+def reader_session(cfg: Config, state: State, passphrase: str, names: list[str] | None = None):
+    """target_session for commands that only read.
+
+    Offline media are opened only under the job lock, because closing the session detaches them. While
+    another job runs they are reported as errors, and the online targets stay readable.
+    """
+    chosen = [t for t in cfg.targets if not names or t.name in names]
+    busy: dict[str, str] = {}
+    with contextlib.ExitStack() as stack:
+        if any(t.offline for t in chosen):
+            try:
+                stack.enter_context(state.exclusive())
+            except LockBusy as exc:
+                busy = {t.name: f"offline target not opened: {exc}" for t in chosen if t.offline}
+        usable = [t.name for t in chosen if t.name not in busy]
+        if not usable:
+            yield {}, busy, {}
+            return
+        with target_session(cfg, state, passphrase, usable) as (opened, errors, detach):
+            errors.update(busy)
+            yield opened, errors, detach
+
+
 # --------------------------------------------------------------------------
 # init
 # --------------------------------------------------------------------------
@@ -260,13 +284,16 @@ def backup(cfg: Config, passphrase: str, tags: list[str] | None = None,
             entries, new_chunks = [], {n: set() for n in live}
             stats = {"files": 0, "dirs": 0, "symlinks": 0, "bytes": 0, "changed_during_backup": 0}
 
-            def unlisted(exc: OSError) -> None:
-                if isinstance(exc, FileNotFoundError):  # directory removed while the job was running
+            skipped = set()
+
+            def unreadable(exc: OSError, path: str | None = None) -> None:
+                if isinstance(exc, FileNotFoundError):  # removed while the job was running
                     stats["changed_during_backup"] += 1
                 else:
-                    errors[f"read:{exc.filename}"] = str(exc)
+                    skipped.add(path or exc.filename)
+                    errors[f"read:{path or exc.filename}"] = str(exc)
 
-            for path in scan(cfg.sources, cfg.exclude, unlisted):
+            def read_entry(path: str) -> dict | None:
                 st = os.lstat(path)
                 entry = {"path": _rel(path), "mode": stat.S_IMODE(st.st_mode), "mtime": st.st_mtime,
                          "uid": st.st_uid, "gid": st.st_gid}
@@ -278,12 +305,7 @@ def backup(cfg: Config, passphrase: str, tags: list[str] | None = None,
                     stats["dirs"] += 1
                 elif stat.S_ISREG(st.st_mode):
                     digest, chunks, size = hashlib.sha256(), [], 0
-                    try:
-                        fh = open(path, "rb")
-                    except OSError as exc:
-                        errors[f"read:{path}"] = str(exc)
-                        continue
-                    with fh:
+                    with open(path, "rb") as fh:
                         while data := fh.read(CHUNK_SIZE):
                             digest.update(data)
                             size += len(data)
@@ -299,15 +321,24 @@ def backup(cfg: Config, passphrase: str, tags: list[str] | None = None,
                             if not live:
                                 raise BackupError(f"all targets failed: {errors}")
                             chunks.append(cid)
-                    after = os.lstat(path)
+                        after = os.fstat(fh.fileno())
                     if after.st_mtime != st.st_mtime or after.st_size != size:
                         stats["changed_during_backup"] += 1
                     entry.update(type="file", size=size, sha256=digest.hexdigest(), chunks=chunks)
                     stats["files"] += 1
                     stats["bytes"] += size
                 else:
-                    continue  # sockets, fifos and devices are skipped on purpose
-                entries.append(entry)
+                    return None  # sockets, fifos and devices are skipped on purpose
+                return entry
+
+            for path in scan(cfg.sources, cfg.exclude, unreadable):
+                try:
+                    entry = read_entry(path)
+                except OSError as exc:
+                    unreadable(exc, path)
+                    continue
+                if entry:
+                    entries.append(entry)
             manifest = {"id": sid, "time": now_utc().isoformat(), "host": socket.gethostname(),
                         "sources": cfg.sources, "tags": tags or [], "version": __version__,
                         "stats": stats, "files": entries}
@@ -319,7 +350,7 @@ def backup(cfg: Config, passphrase: str, tags: list[str] | None = None,
                     ext = _refresh_locks(o, state, cids, new_chunks[name], [f"snapshots/{sid}", "config"])
                     imm = o.backend.immutability()
                     rec = {"status": "ok", "snapshot": sid, "new_chunks": len(new_chunks[name]),
-                           "locks_extended": ext,
+                           "locks_extended": ext, "unreadable": len(skipped),
                            "immutability": {"level": imm.level, "enforced": imm.enforced,
                                             "storage_enforced": imm.storage_enforced}}
                     state.record(name, "backup", rec)
@@ -525,6 +556,10 @@ def restore_snapshot(repos: list[Repository], manifest: dict, dest: str,
         return any(e["path"] == p or e["path"].startswith(p + "/") for p in prefixes)
 
     entries = [e for e in manifest["files"] if wanted(e)]
+    for p in include or []:
+        want = p.strip("/")
+        if not any(e["path"] == want or e["path"].startswith(want + "/") for e in entries):
+            errors.append(f"{p}: no such path in the snapshot")
     dirs = []
     for e in entries:
         try:
@@ -582,7 +617,7 @@ def restore(cfg: Config, passphrase: str, snapshot: str, dest: str, source: str 
             include: list[str] | None = None, overwrite: bool = False) -> dict:
     state = State(cfg.state_dir)
     names = None if source == "auto" else [source]
-    with target_session(cfg, state, passphrase, names) as (opened, errors, _):
+    with reader_session(cfg, state, passphrase, names) as (opened, errors, _):
         ordered = sorted(opened.values(), key=lambda o: o.target.priority)
         manifest, sid, used = None, None, None
         for o in ordered:

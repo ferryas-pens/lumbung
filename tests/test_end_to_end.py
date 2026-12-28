@@ -206,7 +206,7 @@ def test_cli_flow(make_config, tmp_path):
     assert r.invoke(main, base + ["restore", "latest", "--to", str(tmp_path / "r")]).exit_code == 0
     out = tmp_path / "report.md"
     assert r.invoke(main, base + ["report", "-o", str(out)]).exit_code == 0
-    assert "COMPLIANT" in out.read_text()
+    assert "Status: **COMPLIANT**" in out.read_text()
     # Tamper with the NAS copy -> verify fails -> policy exits 2.
     victim = sorted(p for p in (tmp_path / "nas" / "data").rglob("*") if p.is_file())[0]
     victim.write_bytes(b"\x01garbage" * 10)
@@ -354,3 +354,109 @@ def test_sampled_restore_test_does_not_count(make_config):
     assert not res["compliant"] and "50% sample" in policy.to_markdown(res)
     cfg.policy["min_restore_sample_percent"] = 50  # explicit opt-in
     assert policy.evaluate(cfg)["compliant"]
+
+
+def test_unreadable_file_makes_policy_non_compliant(make_config, source, monkeypatch):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    real, blocked = os.lstat, str(source / "db.dump")
+
+    def lstat(path, **kw):
+        if str(path) == blocked:
+            raise PermissionError(13, "Permission denied", blocked)
+        return real(path, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "lstat", lstat)
+        rep = engine.backup(cfg, PW)
+    assert rep["status"] == "failed" and f"read:{blocked}" in rep["errors"]
+    res = policy.evaluate(cfg)
+    assert not res["compliant"] and "skipped 1 unreadable path(s)" in policy.to_markdown(res)
+    assert engine.backup(cfg, PW)["status"] == "ok"
+    assert policy.evaluate(cfg)["compliant"]
+
+
+def test_file_removed_during_backup_is_a_warning(make_config, source, monkeypatch):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    scan = engine.scan
+
+    def racing(*args):
+        for path in scan(*args):
+            if path.endswith("empty.txt"):
+                os.unlink(path)
+            yield path
+
+    monkeypatch.setattr(engine, "scan", racing)
+    rep = engine.backup(cfg, PW)
+    assert rep["status"] == "ok" and rep["stats"]["changed_during_backup"] == 1
+    assert rep["stats"]["files"] == 2
+
+
+def test_readers_leave_offline_drive_to_the_running_job(make_config, tmp_path, monkeypatch):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW)
+    base, scan, seen = ["-c", str(cfg.path)], engine.scan, []
+
+    def busy(*args):
+        for cmd in (["snapshots"], ["ls"], ["restore", "--to", str(tmp_path / "r")], ["ls", "--target", "usb"]):
+            res = CliRunner().invoke(main, base + cmd)
+            seen.append((res.exit_code, (tmp_path / "usb-mount").exists()))
+        yield from scan(*args)
+
+    monkeypatch.setattr(engine, "scan", busy)
+    assert engine.backup(cfg, PW)["status"] == "ok"
+    assert seen == [(1, True), (0, True), (0, True), (1, True)]  # online copies stay readable
+    assert CliRunner().invoke(main, base + ["snapshots"]).exit_code == 0  # the lock is released again
+    assert _usb_detached(cfg, tmp_path)
+
+
+def test_policy_no_probe_uses_recorded_immutability(make_config):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW)
+    res = policy.evaluate(cfg, probe=False)
+    assert res["compliant"]
+    assert {r["title"]: r for r in res["rules"]}["immutable copy"]["counted"] == ["cloud"]
+
+
+def test_target_errors_set_exit_code(make_config, monkeypatch):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    monkeypatch.setenv("LUMBUNG_PASSPHRASE", "wrong")
+    for cmd in ("snapshots", "prune"):
+        res = CliRunner().invoke(main, ["-c", str(cfg.path), cmd])
+        assert res.exit_code == 1 and "nas: ERROR WrongPassphrase" in res.stderr and not res.stdout
+
+
+def test_restore_include_without_match_is_an_error(make_config, source, tmp_path):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="none")
+    base = ["-c", str(cfg.path), "restore", "--to", str(tmp_path / "r"), "--include", f"{source}/docs"]
+    assert CliRunner().invoke(main, base).exit_code == 0
+    res = CliRunner().invoke(main, [*base, "--overwrite", "--include", "no/such"])
+    assert res.exit_code == 1 and "ERROR no/such: no such path in the snapshot" in res.output
+
+
+def test_configuration_and_lock_problems_are_plain_errors(make_config, tmp_path, monkeypatch):
+    cfg = make_config()
+    bad, scalar = tmp_path / "bad.yaml", tmp_path / "scalar.yaml"
+    bad.write_text("targets: [")
+    scalar.write_text("hello")
+    nopass = tmp_path / "nopass.yaml"
+    nopass.write_text(cfg.path.read_text() + "passphrase_file: /no/such/file\n")
+
+    def error(path, *cmd):
+        res = CliRunner().invoke(main, ["-c", str(path), *cmd])
+        assert res.exit_code == 1 and isinstance(res.exception, SystemExit), (cmd, res.exception)
+        return res.output
+
+    assert "not found" in error(tmp_path / "none.yaml", "report")
+    assert "not valid YAML" in error(bad, "policy")
+    assert "YAML mapping" in error(scalar, "policy")
+    with engine.State(cfg.state_dir).exclusive():
+        assert "another Lumbung job is running" in error(cfg.path, "prune")
+    monkeypatch.delenv("LUMBUNG_PASSPHRASE")
+    assert "passphrase_file /no/such/file cannot be read" in error(nopass, "backup")
