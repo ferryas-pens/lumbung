@@ -15,7 +15,7 @@ The widely cited 3-2-1-1-0 rule asks for three copies, two media types, one off-
 | 1 | One off-site copy | Healthy targets whose `site` differs from `production.site`. |
 | 1 | One immutable copy | Retention lock that the **storage** enforces and Lumbung probes live: S3 Object Lock (COMPLIANCE/GOVERNANCE) or `chattr +i` on a hardened Linux repository. A software-only lock is reported but not counted. |
 | 1 | One offline / air-gapped copy | Target with `connect_cmd`/`disconnect_cmd`. It must be verifiably unreachable after every job and still unreachable when the policy is checked. |
-| 0 | Zero errors | The latest verification on every target must be a full **restore test** with zero errors. Checksums alone are not enough. |
+| 0 | Zero errors | The latest verification on every target must be a full **restore test** with zero errors. Checksums alone are not enough, and neither is a sampled restore test unless you lower `min_restore_sample_percent`. |
 
 `lumbung policy` exits with code **2** when any rule fails, so it can gate monitoring, CI, or an audit pipeline.
 

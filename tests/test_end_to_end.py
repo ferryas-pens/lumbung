@@ -294,3 +294,63 @@ def test_init_detaches_and_reports_problem(make_config, tmp_path):
     cfg.target("usb").spec["offline"]["disconnect_cmd"] = "true"
     with pytest.raises(engine.BackendError, match="not detached"):
         engine.init_targets(cfg, PW)
+
+
+def test_unreadable_directory_fails_the_backup(make_config, source, monkeypatch):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    real, blocked = os.scandir, str(source / "docs")
+
+    def scandir(path="."):  # chmod would not stop root, so refuse the listing here
+        if str(path) == blocked:
+            raise PermissionError(13, "Permission denied", blocked)
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    res = CliRunner().invoke(main, ["-c", str(cfg.path), "backup", "--verify", "none"])
+    assert res.exit_code == 1 and "status: failed" in res.output
+    assert f"read:{blocked}: FAILED" in res.output
+
+
+def test_directory_symlink_is_backed_up_but_not_followed(make_config, source, tmp_path):
+    (source / "current").symlink_to("docs")
+    (source / "skip.tmp").symlink_to("docs")
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    assert engine.backup(cfg, PW)["stats"]["symlinks"] == 2  # "link" and "current"; skip.tmp is excluded
+    assert engine.restore(cfg, PW, "latest", str(tmp_path / "r"), source="nas")["errors"] == []
+    restored = tmp_path / "r" / str(source).lstrip("/")
+    assert os.readlink(restored / "current") == "docs"
+    assert not os.path.lexists(restored / "skip.tmp")
+
+
+def test_shipped_verify_unit_leaves_setup_compliant(make_config):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW, verify_level="none")
+    unit = Path(__file__).parents[1] / "deploy" / "systemd" / "lumbung-verify.service"
+    jobs = [ln.split()[1:] for ln in unit.read_text().splitlines() if ln.startswith("ExecStart=")]
+    assert jobs
+    for args in jobs:
+        assert CliRunner().invoke(main, ["-c", str(cfg.path), *args]).exit_code == 0
+    assert policy.evaluate(cfg)["compliant"]
+
+
+def test_unknown_target_is_an_error(make_config):
+    base = ["-c", str(make_config().path)]
+    for args in (["backup", "--target"], ["verify", "--target"], ["snapshots", "--target"], ["ls", "--target"],
+                 ["prune", "--target"], ["restore", "--to", "r", "--from"]):
+        res = CliRunner().invoke(main, [*base, *args, "typo"])
+        assert res.exit_code == 1 and "Error: unknown target 'typo'" in res.output, args
+
+
+def test_sampled_restore_test_does_not_count(make_config):
+    cfg = make_config()
+    engine.init_targets(cfg, PW)
+    engine.backup(cfg, PW)
+    assert policy.evaluate(cfg)["compliant"]
+    engine.verify(cfg, PW, None, "restore-test", sample_percent=50)
+    res = policy.evaluate(cfg)
+    assert not res["compliant"] and "50% sample" in policy.to_markdown(res)
+    cfg.policy["min_restore_sample_percent"] = 50  # explicit opt-in
+    assert policy.evaluate(cfg)["compliant"]

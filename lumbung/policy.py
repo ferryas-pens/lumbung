@@ -79,6 +79,9 @@ def assess_target(cfg: Config, t, state: State, probe: bool = True) -> TargetHea
             problems.append(f"last verification is {v_age:.0f} h old (limit {pol['max_verify_age_hours']} h)")
         if pol["require_restore_test"] and v.get("level") != "restore-test":
             problems.append(f"last verification level is {v.get('level')!r}, a restore-test is required")
+        elif pol["require_restore_test"] and v.get("sample_percent", 100) < pol["min_restore_sample_percent"]:
+            problems.append(f"last restore-test covered a {v['sample_percent']:g}% sample "
+                            f"(minimum {pol['min_restore_sample_percent']:g}%)")
         if b.get("snapshot") and v.get("snapshot") and v["snapshot"] < b["snapshot"]:
             problems.append("latest snapshot has not been verified yet")
 

@@ -24,6 +24,7 @@ DEFAULT_POLICY = {
     "min_offline": 1,
     "max_errors": 0,
     "require_restore_test": True,  # the "0" needs a real restore, not only a checksum pass
+    "min_restore_sample_percent": 100,  # a sampled restore test does not prove the whole copy
     "max_backup_age_hours": 26,
     "max_verify_age_hours": 168,
     "offline_max_backup_age_hours": 192,  # air-gapped media are rotated less often

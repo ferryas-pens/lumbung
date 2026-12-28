@@ -31,9 +31,12 @@ def main(ctx, config_path):
     ctx.obj = {"config_path": config_path}
 
 
-def _cfg(ctx):
+def _cfg(ctx, targets=()):
+    """Load the configuration and passphrase, and reject target names that are not configured."""
     try:
         cfg = load(ctx.obj["config_path"])
+        for name in targets:
+            cfg.target(name)
         return cfg, cfg.passphrase()
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -61,7 +64,7 @@ def init(ctx):
 @click.pass_context
 def backup(ctx, tag, verify_level, targets, as_json):
     """Back up all sources to every target, verify, then detach offline media."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, targets)
     try:
         rep = engine.backup(cfg, pw, list(tag), verify_level, list(targets) or None)
     except (engine.BackupError, LockBusy) as exc:
@@ -95,7 +98,7 @@ def backup(ctx, tag, verify_level, targets, as_json):
 @click.pass_context
 def verify(ctx, targets, level, snapshot, sample, as_json):
     """Prove backups are restorable (the '0' in 3-2-1-1-1-0)."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, targets)
     try:
         out = engine.verify(cfg, pw, list(targets) or None, level, snapshot, sample)
     except LockBusy as exc:
@@ -122,7 +125,7 @@ def verify(ctx, targets, level, snapshot, sample, as_json):
 @click.pass_context
 def restore(ctx, snapshot, dest, source, include, overwrite, as_json):
     """Restore a snapshot into a directory (never in place unless you point --to there)."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, () if source == "auto" else [source])
     try:
         out = engine.restore(cfg, pw, snapshot, dest, source, list(include) or None, overwrite)
     except Exception as exc:
@@ -145,7 +148,7 @@ def restore(ctx, snapshot, dest, source, include, overwrite, as_json):
 @click.pass_context
 def snapshots(ctx, targets, as_json):
     """List snapshots on each target."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, targets)
     opened, errors = engine.open_targets(cfg, pw, list(targets) or None)
     try:
         out = {n: o.repo.list_snapshots() for n, o in opened.items()}
@@ -170,7 +173,7 @@ def snapshots(ctx, targets, as_json):
 @click.pass_context
 def ls_cmd(ctx, snapshot, target):
     """List files in a snapshot."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, [target] if target else ())
     opened, errors = engine.open_targets(cfg, pw, [target] if target else None)
     try:
         if not opened:
@@ -192,7 +195,7 @@ def ls_cmd(ctx, snapshot, target):
 @click.pass_context
 def prune(ctx, targets, dry_run, as_json):
     """Apply retention; locked (immutable) objects are skipped, never forced."""
-    cfg, pw = _cfg(ctx)
+    cfg, pw = _cfg(ctx, targets)
     out = engine.prune(cfg, pw, list(targets) or None, dry_run)
 
     def human(o):

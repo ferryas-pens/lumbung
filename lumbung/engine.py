@@ -44,6 +44,7 @@ class VerifyResult:
     target: str
     snapshot: str
     level: str
+    sample_percent: float = 100
     files_checked: int = 0
     chunks_checked: int = 0
     errors: list[str] = field(default_factory=list)
@@ -54,7 +55,8 @@ class VerifyResult:
         return not self.errors
 
     def as_dict(self) -> dict:
-        return {"snapshot": self.snapshot, "level": self.level, "files_checked": self.files_checked,
+        return {"snapshot": self.snapshot, "level": self.level,
+                "sample_percent": self.sample_percent, "files_checked": self.files_checked,
                 "chunks_checked": self.chunks_checked, "errors": len(self.errors),
                 "error_samples": self.errors[:20], "seconds": round(self.seconds, 2)}
 
@@ -197,14 +199,18 @@ def init_targets(cfg: Config, passphrase: str) -> dict[str, str]:
 # backup
 # --------------------------------------------------------------------------
 
-def scan(sources: list[str], exclude: list[str]):
+def scan(sources: list[str], exclude: list[str], on_error=None):
+    """Yield every path to back up. Directories that cannot be listed are passed to on_error(OSError)."""
     for src in sources:
         if not os.path.lexists(src):
             raise BackupError(f"source {src} does not exist")
         if os.path.isdir(src) and not os.path.islink(src):
-            for root, dirs, files in os.walk(src, followlinks=False):
+            for root, dirs, files in os.walk(src, onerror=on_error, followlinks=False):
                 dirs[:] = sorted(d for d in dirs if not _excluded(os.path.join(root, d), exclude))
                 yield root
+                for d in dirs:  # os.walk lists symlinks to directories here but never visits them
+                    if os.path.islink(os.path.join(root, d)):
+                        yield os.path.join(root, d)
                 for f in sorted(files):
                     full = os.path.join(root, f)
                     if not _excluded(full, exclude):
@@ -253,7 +259,14 @@ def backup(cfg: Config, passphrase: str, tags: list[str] | None = None,
             started = time.monotonic()
             entries, new_chunks = [], {n: set() for n in live}
             stats = {"files": 0, "dirs": 0, "symlinks": 0, "bytes": 0, "changed_during_backup": 0}
-            for path in scan(cfg.sources, cfg.exclude):
+
+            def unlisted(exc: OSError) -> None:
+                if isinstance(exc, FileNotFoundError):  # directory removed while the job was running
+                    stats["changed_during_backup"] += 1
+                else:
+                    errors[f"read:{exc.filename}"] = str(exc)
+
+            for path in scan(cfg.sources, cfg.exclude, unlisted):
                 st = os.lstat(path)
                 entry = {"path": _rel(path), "mode": stat.S_IMODE(st.st_mode), "mtime": st.st_mtime,
                          "uid": st.st_uid, "gid": st.st_gid}
@@ -349,7 +362,7 @@ def _hook_failure(cfg: Config, errors: dict, sid: str = "") -> None:
 
 def verify_repo(repo: Repository, sid: str, level: str, sample_percent: float = 100,
                 scratch: str | None = None) -> VerifyResult:
-    res = VerifyResult(repo.name, sid, level)
+    res = VerifyResult(repo.name, sid, level, sample_percent)
     t0 = time.monotonic()
     try:
         manifest = repo.load_snapshot(sid)
